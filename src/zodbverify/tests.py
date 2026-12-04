@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from persistent import Persistent
 from ZODB.Connection import TransactionMetaData
+from ZODB.persistentclass import PersistentMetaClass
 from zodbverify.verify import class_is_persistent
 from zodbverify.verify import verify_record
 from zodbverify.verify import verify_zodb
@@ -68,15 +69,43 @@ class TestClassIsPersistent(unittest.TestCase):
             (False, "zodbverify.tests.ANonPersistentThing"),
         )
 
-    def test_broken_class_is_not_reported(self):
-        # ZODB replaces a class whose module is gone with a PersistentBroken
-        # subclass while loading, so it must not be reported here. Missing
-        # modules are reported by the unpickling step instead.
-        is_persistent, class_name = class_is_persistent(
-            (("no.such.module", "Gone"), ())
+    def test_old_style_reference_to_missing_module_raises(self):
+        # Unpickling an old style reference only reads two strings, so a
+        # missing module or class must be reported here.
+        with self.assertRaises(ImportError) as cm:
+            class_is_persistent((("no.such.module", "Gone"), ()))
+        self.assertEqual(
+            str(cm.exception), "cannot import name 'Gone' from 'no.such.module'"
         )
-        self.assertTrue(is_persistent)
-        self.assertEqual(class_name, "no.such.module.Gone")
+
+    def test_old_style_reference_to_missing_class_raises(self):
+        with self.assertRaises(ImportError) as cm:
+            class_is_persistent((("zodbverify.tests", "Gone"), ()))
+        self.assertEqual(
+            str(cm.exception), "cannot import name 'Gone' from 'zodbverify.tests'"
+        )
+
+    def test_persistent_class_stored_in_database(self):
+        # The record of a class stored with ZODB.persistentclass has the
+        # metaclass as class.
+        self.assertEqual(
+            class_is_persistent(
+                (PersistentMetaClass, ("C", (object,), {}, None))
+            ),
+            (True, "ZODB.persistentclass.PersistentMetaClass"),
+        )
+
+    def test_not_a_class(self):
+        # The name must not contain an address, so the same issue in
+        # several records is grouped together in the summary.
+        self.assertEqual(
+            class_is_persistent(ANonPersistentThing()),
+            (False, "zodbverify.tests.ANonPersistentThing instance"),
+        )
+
+    def test_malformed_class_info_raises(self):
+        with self.assertRaises(ValueError):
+            class_is_persistent((APersistentThing, (), "extra"))
 
 
 class TestVerifyRecord(unittest.TestCase):
@@ -94,6 +123,28 @@ class TestVerifyRecord(unittest.TestCase):
         success, msg = verify_record(OID, b"this is not a pickle")
         self.assertFalse(success)
         self.assertNotIn("NotPersistent", msg)
+
+    def test_missing_module_is_reported(self):
+        # A new style reference is resolved by the unpickler itself.
+        data = b"cno.such.module\nGone\n." + pickle.dumps({}, protocol=3)
+        self.assertEqual(
+            verify_record(OID, data),
+            (False, "ModuleNotFoundError: No module named 'no'"),
+        )
+
+    def test_old_style_missing_module_is_reported(self):
+        self.assertEqual(
+            verify_record(OID, make_record((("no.such.module", "Gone"), ()))),
+            (False, "ImportError: cannot import name 'Gone' from 'no.such.module'"),
+        )
+
+    def test_malformed_class_info_is_reported(self):
+        # This must not stop the scan of the whole database.
+        success, msg = verify_record(
+            OID, make_record((APersistentThing, (), "extra"))
+        )
+        self.assertFalse(success)
+        self.assertTrue(msg.startswith("ValueError: "), msg)
 
 
 class TestVerifyZODB(unittest.TestCase):
@@ -145,3 +196,15 @@ class TestVerifyZODB(unittest.TestCase):
         output = self._verify()
         self.assertIn("Found 1 records that could not be loaded.", output)
         self.assertIn("NotPersistent: zodbverify.tests.ANonPersistentThing", output)
+
+    def test_persistent_class_in_database_passes(self):
+        storage = ZODB.FileStorage.FileStorage(self.path)
+        db = ZODB.DB(storage)
+        connection = db.open()
+        connection.root()["cls"] = PersistentMetaClass(
+            "C", (object,), {"__module__": "__zodb__"}
+        )
+        transaction.commit()
+        db.close()
+        output = self._verify()
+        self.assertIn("Found 0 records that could not be loaded.", output)
