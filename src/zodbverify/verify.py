@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 from collections import defaultdict
+from persistent import Persistent
+from ZODB.broken import Broken
+from ZODB.broken import find_global
 from ZODB.interfaces import IStorageCurrentRecordIteration
+from ZODB.persistentclass import PersistentMetaClass
 from ZODB.serialize import PersistentUnpickler
 from ZODB.utils import oid_repr
 
@@ -82,7 +86,82 @@ def verify_record(oid, data, debug=False):
         # The same issues should have the same msg
         msg = "{}: {}".format(e.__class__.__name__, str(e))
         return False, msg
+
+    try:
+        is_persistent, class_name = class_is_persistent(class_info)
+    except Exception as e:
+        logger.info(
+            "\nCould not check class {!r} of record {} ({!r}):".format(
+                class_info, oid_repr(oid), oid
+            )
+        )
+        logger.info(traceback.format_exc())
+        if debug:
+            pdb.set_trace()
+        return False, "{}: {}".format(e.__class__.__name__, str(e))
+    if not is_persistent:
+        logger.info(
+            "\nRecord {} ({!r}) has class {}, "
+            "which is not a subclass of persistent.Persistent.".format(
+                oid_repr(oid), oid, class_name
+            )
+        )
+        if debug:
+            pdb.set_trace()
+        return False, "NotPersistent: {}".format(class_name)
     return True, None
+
+
+def class_is_persistent(class_info):
+    """Check the class of a record against persistent.Persistent.
+
+    Every record in a ZODB is an instance of a Persistent subclass. It is
+    possible to end up with a record that is not, for instance by using
+    zodbupdate to rename a persistent class to a non-persistent one. Such a
+    record unpickles fine on its own, so the checks above do not notice it,
+    but loading it through a connection fails later with
+    ``TypeError: Cache values must be persistent objects``.
+
+    The class is resolved the same way ZODB.serialize.ObjectReader.getGhost
+    resolves it. Returns a ``(is_persistent, class_name)`` tuple.
+
+    Raises ImportError when an old style ``(module_name, class_name)``
+    reference points to a module or class that does not exist, and
+    ValueError or TypeError when the class metadata is malformed.
+    """
+    klass = class_info
+    if isinstance(klass, tuple):
+        klass, args = klass
+        if isinstance(klass, tuple):
+            # Old style (module_name, class_name) reference. Unpickling it
+            # only reads two strings, so nothing has checked yet whether the
+            # class exists. find_global returns a Broken class if it does
+            # not.
+            module_name, name = klass
+            klass = find_global(module_name, name)
+            if isinstance(klass, type) and issubclass(klass, Broken):
+                raise ImportError(
+                    "cannot import name {!r} from {!r}".format(name, module_name)
+                )
+
+    if not isinstance(klass, type):
+        # Not a class. Do not use repr: it may contain an address, which
+        # would make the same issue in different records look different.
+        return False, "{}.{} instance".format(
+            type(klass).__module__, type(klass).__name__
+        )
+
+    class_name = "{}.{}".format(klass.__module__, klass.__name__)
+    if issubclass(klass, Broken):
+        # ZODB turns these into a PersistentBroken subclass while loading,
+        # so they are not what this check is looking for.
+        return True, class_name
+    if issubclass(klass, PersistentMetaClass):
+        # A class stored in the database with ZODB.persistentclass. The
+        # class of such a record is the metaclass, which is not a subclass
+        # of Persistent, but its instances are persistent.
+        return True, class_name
+    return issubclass(klass, Persistent), class_name
 
 
 def persistent_load(ref):

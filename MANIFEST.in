@@ -9,3 +9,5 @@ global-exclude *.pyc
 
 recursive-exclude news *
 exclude news
+include tox.ini
+recursive-exclude .github *
